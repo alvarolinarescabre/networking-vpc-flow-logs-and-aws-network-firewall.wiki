@@ -237,7 +237,7 @@ Outputs:
     Value: !Ref FirewallLogGroup
 ```
 
-### Puntos clave de la plantilla:
+**Puntos clave de la plantilla:**
 
 *   `RuleGroup` de tipo `STATEFUL` con `RulesSourceList` — este es el formato más simple de regla de Network Firewall: una lista de dominios a bloquear (`DENYLIST`), evaluados contra el `HTTP_HOST` (para tráfico HTTP sin cifrar) y el `TLS_SNI` (el nombre de dominio visible en el handshake TLS, incluso para tráfico HTTPS cifrado — Network Firewall puede filtrar por dominio sin necesidad de descifrar el tráfico).
 *   `StatelessDefaultActions: aws:forward_to_sfe` — indica que todo el tráfico se envía al motor de inspección con estado (Stateful Firewall Engine); es la configuración estándar cuando solo se usan reglas stateful, como en esta práctica introductoria.
