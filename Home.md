@@ -35,206 +35,233 @@ VPC
 
 ```yaml
 AWSTemplateFormatVersion: '2010-09-09'
-Description: >
-  Modulo 9 - Practica 5: AWS Network Firewall + VPC Flow Logs - auditoria y proteccion de trafico.
+Description: VPC Flow Logs + AWS Network Firewall lab
+
+Parameters:
+  BlockedDomain:
+    Type: String
+    Default: "badsite.example.com"
+    Description: Dominio que el firewall bloqueará
 
 Resources:
 
-  Practica5Vpc:
-    Type: 'AWS::EC2::VPC'
+  LabVPC:
+    Type: AWS::EC2::VPC
     Properties:
-      CidrBlock: '10.150.0.0/16'
+      CidrBlock: 10.0.0.0/16
       EnableDnsSupport: true
       EnableDnsHostnames: true
-
-  ## --- Subred protegida (donde vive la instancia bajo prueba) ---
-  SubnetProtegida:
-    Type: 'AWS::EC2::Subnet'
-    Properties:
-      VpcId: !Ref Practica5Vpc
-      CidrBlock: '10.150.1.0/24'
-      AvailabilityZone: !Select [0, !GetAZs '']
-
-  ## --- Subred del Firewall (requisito de Network Firewall: subred dedicada) ---
-  SubnetFirewall:
-    Type: 'AWS::EC2::Subnet'
-    Properties:
-      VpcId: !Ref Practica5Vpc
-      CidrBlock: '10.150.2.0/24'
-      AvailabilityZone: !Select [0, !GetAZs '']
-
-  ## --- Subred publica (Internet Gateway) ---
-  SubnetPublica:
-    Type: 'AWS::EC2::Subnet'
-    Properties:
-      VpcId: !Ref Practica5Vpc
-      CidrBlock: '10.150.3.0/24'
-      AvailabilityZone: !Select [0, !GetAZs '']
-      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: netfw-lab-vpc
 
   InternetGateway:
-    Type: 'AWS::EC2::InternetGateway'
+    Type: AWS::EC2::InternetGateway
 
-  AttachGateway:
-    Type: 'AWS::EC2::VPCGatewayAttachment'
+  VPCGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
     Properties:
-      VpcId: !Ref Practica5Vpc
+      VpcId: !Ref LabVPC
       InternetGatewayId: !Ref InternetGateway
 
-  ## ============================================
-  ## AWS NETWORK FIREWALL
-  ## ============================================
-  RuleGroup:
-    Type: 'AWS::NetworkFirewall::RuleGroup'
+  FirewallSubnet:
+    Type: AWS::EC2::Subnet
     Properties:
-      RuleGroupName: 'Modulo9-Practica5-BloqueoDominio'
-      Type: 'STATEFUL'
+      VpcId: !Ref LabVPC
+      CidrBlock: 10.0.0.0/24
+      AvailabilityZone: eu-west-1a
+      Tags:
+        - Key: Name
+          Value: firewall-subnet
+
+  ProtectedSubnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref LabVPC
+      CidrBlock: 10.0.1.0/24
+      AvailabilityZone: eu-west-1a
+      Tags:
+        - Key: Name
+          Value: protected-subnet
+
+  # -- Rule group: bloquea el dominio indicado, permite el resto --
+  DomainBlockRuleGroup:
+    Type: AWS::NetworkFirewall::RuleGroup
+    Properties:
+      RuleGroupName: block-domain-rule-group
+      Type: STATEFUL
       Capacity: 100
-      RuleGroupProperties:
+      RuleGroup:
         RulesSource:
           RulesSourceList:
-            Targets:
-              - '.example.com'
+            GeneratedRulesType: DENYLIST
             TargetTypes:
-              - 'HTTP_HOST'
-              - 'TLS_SNI'
-            GeneratedRulesType: 'DENYLIST'
+              - TLS_SNI
+              - HTTP_HOST
+            Targets:
+              - !Ref BlockedDomain
 
   FirewallPolicy:
-    Type: 'AWS::NetworkFirewall::FirewallPolicy'
+    Type: AWS::NetworkFirewall::FirewallPolicy
     Properties:
-      FirewallPolicyName: 'Modulo9-Practica5-Policy'
+      FirewallPolicyName: netfw-lab-policy
       FirewallPolicy:
         StatelessDefaultActions:
-          - 'aws:forward_to_sfe'
+          - "aws:forward_to_sfe"
         StatelessFragmentDefaultActions:
-          - 'aws:forward_to_sfe'
+          - "aws:forward_to_sfe"
         StatefulRuleGroupReferences:
-          - ResourceArn: !Ref RuleGroup
+          - ResourceArn: !Ref DomainBlockRuleGroup
 
-  NetworkFirewall:
-    Type: 'AWS::NetworkFirewall::Firewall'
+  LabFirewall:
+    Type: AWS::NetworkFirewall::Firewall
     Properties:
-      FirewallName: 'Modulo9-Practica5-Firewall'
-      VpcId: !Ref Practica5Vpc
-      FirewallPolicyArn: !GetAtt FirewallPolicy.FirewallPolicyArn
+      FirewallName: netfw-lab-firewall
+      VpcId: !Ref LabVPC
+      FirewallPolicyArn: !Ref FirewallPolicy
       SubnetMappings:
-        - SubnetId: !Ref SubnetFirewall
+        - SubnetId: !Ref FirewallSubnet
+      SubnetChangeProtection: false
+      FirewallPolicyChangeProtection: false
 
-  ## --- Logging del propio firewall (alertas y flujo) hacia CloudWatch ---
-  FirewallLogGroup:
-    Type: 'AWS::Logs::LogGroup'
+  FirewallSubnetRouteTable:
+    Type: AWS::EC2::RouteTable
     Properties:
-      LogGroupName: '/practica5/network-firewall'
-      RetentionInDays: 7
+      VpcId: !Ref LabVPC
 
-  FirewallLoggingConfig:
-    Type: 'AWS::NetworkFirewall::LoggingConfiguration'
+  FirewallSubnetRTAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
     Properties:
-      FirewallArn: !GetAtt NetworkFirewall.FirewallArn
-      LoggingConfiguration:
-        LogDestinationConfigs:
-          - LogType: 'ALERT'
-            LogDestinationType: 'CloudWatchLogs'
-            LogDestination:
-              logGroup: !Ref FirewallLogGroup
-          - LogType: 'FLOW'
-            LogDestinationType: 'CloudWatchLogs'
-            LogDestination:
-              logGroup: !Ref FirewallLogGroup
+      SubnetId: !Ref FirewallSubnet
+      RouteTableId: !Ref FirewallSubnetRouteTable
 
-  ## ============================================
-  ## VPC FLOW LOGS (a nivel de VPC completa)
-  ## ============================================
-  FlowLogsLogGroup:
-    Type: 'AWS::Logs::LogGroup'
+  FirewallSubnetDefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: VPCGatewayAttachment
     Properties:
-      LogGroupName: '/practica5/vpc-flow-logs'
-      RetentionInDays: 7
+      RouteTableId: !Ref FirewallSubnetRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
 
-  FlowLogsRole:
-    Type: 'AWS::IAM::Role'
+  ProtectedSubnetRouteTable:
+    Type: AWS::EC2::RouteTable
     Properties:
-      RoleName: 'Modulo9-Practica5-FlowLogs-Role'
+      VpcId: !Ref LabVPC
+
+  ProtectedSubnetRTAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref ProtectedSubnet
+      RouteTableId: !Ref ProtectedSubnetRouteTable
+
+  # -- IGW edge route table: dirige el tráfico de vuelta hacia la subred
+  #    protegida a través del endpoint del firewall --
+  IGWRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref LabVPC
+
+  IGWRouteTableAssoc:
+    Type: AWS::EC2::GatewayRouteTableAssociation
+    Properties:
+      GatewayId: !Ref InternetGateway
+      RouteTableId: !Ref IGWRouteTable
+
+  # -- Flow Logs --
+  FlowLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /netfw-lab/vpc-flow-logs
+      RetentionInDays: 3
+
+  FlowLogRole:
+    Type: AWS::IAM::Role
+    Properties:
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
         Statement:
           - Effect: Allow
             Principal:
-              Service: 'vpc-flow-logs.amazonaws.com'
-            Action: 'sts:AssumeRole'
+              Service: vpc-flow-logs.amazonaws.com
+            Action: sts:AssumeRole
       Policies:
-        - PolicyName: 'FlowLogsToCloudWatch'
+        - PolicyName: flow-logs-to-cwl
           PolicyDocument:
             Version: '2012-10-17'
             Statement:
               - Effect: Allow
                 Action:
-                  - 'logs:CreateLogStream'
-                  - 'logs:PutLogEvents'
-                Resource: !GetAtt FlowLogsLogGroup.Arn
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                  - logs:DescribeLogGroups
+                  - logs:DescribeLogStreams
+                Resource: "*"
 
-  VpcFlowLog:
-    Type: 'AWS::EC2::FlowLog'
+  VPCFlowLog:
+    Type: AWS::EC2::FlowLog
     Properties:
-      ResourceType: 'VPC'
-      ResourceId: !Ref Practica5Vpc
-      TrafficType: 'ALL'
-      LogDestinationType: 'cloud-watch-logs'
-      LogGroupName: !Ref FlowLogsLogGroup
-      DeliverLogsPermissionArn: !GetAtt FlowLogsRole.Arn
+      ResourceType: VPC
+      ResourceId: !Ref LabVPC
+      TrafficType: ALL
+      LogDestinationType: cloud-watch-logs
+      LogGroupName: !Ref FlowLogGroup
+      DeliverLogsPermissionArn: !GetAtt FlowLogRole.Arn
 
-  ## ============================================
-  ## Instancia bajo prueba + bastion
-  ## ============================================
+  # -- Instancia de prueba en subred protegida, acceso vía SSM --
   InstanceRole:
-    Type: 'AWS::IAM::Role'
+    Type: AWS::IAM::Role
     Properties:
-      RoleName: 'Modulo9-Practica5-InstanceRole'
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
         Statement:
           - Effect: Allow
             Principal:
-              Service: 'ec2.amazonaws.com'
-            Action: 'sts:AssumeRole'
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
       ManagedPolicyArns:
-        - 'arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore'
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
 
   InstanceProfile:
-    Type: 'AWS::IAM::InstanceProfile'
+    Type: AWS::IAM::InstanceProfile
     Properties:
       Roles:
         - !Ref InstanceRole
 
-  InstanceSecurityGroup:
-    Type: 'AWS::EC2::SecurityGroup'
+  TestInstanceSG:
+    Type: AWS::EC2::SecurityGroup
     Properties:
-      GroupDescription: 'Sin restricciones adicionales - el filtrado lo hace Network Firewall'
-      VpcId: !Ref Practica5Vpc
+      GroupDescription: Test instance SG - no inbound needed
+      VpcId: !Ref LabVPC
+      SecurityGroupEgress:
+        - IpProtocol: "-1"
+          CidrIp: 0.0.0.0/0
 
-  InstanciaDePrueba:
-    Type: 'AWS::EC2::Instance'
+  TestInstance:
+    Type: AWS::EC2::Instance
     Properties:
-      ImageId: '{{resolve:ssm:/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64}}'
-      InstanceType: 't3.micro'
-      IamInstanceProfile: !Ref InstanceProfile
-      SubnetId: !Ref SubnetPublica
+      InstanceType: t3.micro
+      SubnetId: !Ref ProtectedSubnet
       SecurityGroupIds:
-        - !GetAtt InstanceSecurityGroup.GroupId
+        - !Ref TestInstanceSG
+      IamInstanceProfile: !Ref InstanceProfile
+      ImageId: "{{resolve:ssm:/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64}}"
       Tags:
         - Key: Name
-          Value: 'Modulo9-Practica5-InstanciaPrueba'
+          Value: netfw-test-instance
 
 Outputs:
-  InstanciaDePruebaId:
-    Value: !Ref InstanciaDePrueba
+  VPCId:
+    Value: !Ref LabVPC
   FirewallArn:
-    Value: !GetAtt NetworkFirewall.FirewallArn
-  FlowLogsLogGroupName:
-    Value: !Ref FlowLogsLogGroup
-  FirewallLogGroupName:
-    Value: !Ref FirewallLogGroup
+    Value: !Ref LabFirewall
+  TestInstanceId:
+    Value: !Ref TestInstance
+  FlowLogGroupName:
+    Value: !Ref FlowLogGroup
+  ProtectedRouteTableId:
+    Value: !Ref ProtectedSubnetRouteTable
+  IGWRouteTableId:
+    Value: !Ref IGWRouteTable
 ```
 
 **Puntos clave de la plantilla:**
