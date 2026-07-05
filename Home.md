@@ -42,7 +42,7 @@ Guarda esto como `modulo9-practica5-network-firewall.yaml`:
 
 ```yaml
 AWSTemplateFormatVersion: '2010-09-09'
-Description: Modulo 9 - Practica 5: AWS Network Firewall + VPC Flow Logs
+Description: 'Modulo 9 - Practica 5: AWS Network Firewall + VPC Flow Logs'
 
 Resources:
 
