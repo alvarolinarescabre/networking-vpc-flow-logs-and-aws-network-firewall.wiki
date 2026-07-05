@@ -1,44 +1,48 @@
-# Networking VPC Flow Logs y AWS Network Firewall — Auditoría y protección de tráfico
+# Networking VPC Flow Logs y AWS Network Firewall — Auditoría y Protección de Tráfico
 
 ## Objetivo
-Desplegar AWS Network Firewall como capa de inspección de tráfico centralizada a nivel de VPC, combinándolo con VPC Flow Logs para tener tanto la capacidad de bloquear activamente tráfico según reglas (Network Firewall) como de auditar pasivamente todo lo que ocurre en la red (Flow Logs) — cerrando el Módulo 9 con la capa de seguridad de red más avanzada de la plataforma, y retomando/expandiendo la práctica de Flow Logs de la serie de VPC.
 
-## Por qué Network Firewall y no solo Security Groups/NACLs
-Ya viste en el Módulo 8 que Security Groups (con estado, a nivel de instancia) y NACLs (sin estado, a nivel de subred) cubren el filtrado básico de tráfico por IP/puerto/protocolo. Network Firewall añade una capa que ninguno de los dos puede ofrecer: inspección basada en reglas con estado de aplicación, patrones de dominio, y firmas de intrusión — no solo "permite/deniega según IP y puerto", sino "permite/deniega según qué dominio HTTP se solicita" o "detecta y bloquea patrones de tráfico maliciosos conocidos".
+Desplegar una arquitectura de red que combine dos capas de visibilidad y control de tráfico:
 
-| Característica | Security Groups | NACLs | Network Firewall |
-| :--- | :--- | :--- | :--- |
-| **Nivel** | Instancia | Subred | VPC completa (tráfico norte-sur) |
-| **Con estado** | Sí | No | Sí |
-| **Filtra por IP/puerto** | Sí | Sí | Sí |
-| **Filtra por dominio** (ej. `*.ejemplo-malicioso.com`) | No | No | Sí |
-| **Detección de firmas de intrusión (IDS/IPS)** | No | No | Sí |
-| **Coste** | Gratis | Gratis | De pago (por hora + por GB inspeccionado) |
+- **AWS Network Firewall**: inspección con estado del tráfico de salida de una subred protegida, con una regla que bloquea un dominio concreto.
+- **VPC Flow Logs**: registro de los flujos IP a nivel de VPC.
 
-## Arquitectura de la práctica
+## Arquitectura
 
-```text
-VPC
- ├── Subred de Firewall (donde vive el endpoint de Network Firewall)
- ├── Subred protegida (instancia bajo prueba)
- │
- ├── Network Firewall
- │     ├── Regla: bloquear dominio especifico (ej. example.com)
- │     └── Regla: permitir el resto del trafico HTTP/HTTPS
- │
- └── VPC Flow Logs → CloudWatch Logs (auditoria de TODO el trafico, incluido lo que bloquea el firewall)
+```
+                         Internet
+                            │
+                     ┌──────┴──────┐
+                     │   Internet   │
+                     │   Gateway    │
+                     └──────┬──────┘
+                            │
+        ┌───────────────────┴───────────────────┐
+        │           Practica5Vpc 10.150.0.0/16    │
+        │                                          │
+        │   ┌─────────────────┐   ┌─────────────┐ │
+        │   │ SubnetFirewall  │   │ SubnetProte-│ │
+        │   │  10.150.2.0/24  │   │ gida        │ │
+        │   │                 │   │ 10.150.1.0/24│ │
+        │   │ [FW Endpoint]───┼───│ [EC2 + EIP] │ │
+        │   └─────────────────┘   └─────────────┘ │
+        │                                          │
+        │         VPC Flow Logs (toda la VPC)      │
+        └──────────────────────────────────────────┘
 ```
 
-> **Nota de alcance:** Network Firewall requiere una arquitectura de subredes específica (subred dedicada al firewall + rutas que fuerzan el tráfico a pasar por él) que es sustancialmente más compleja que el resto de prácticas del programa. Esta plantilla implementa la versión mínima funcional — en una arquitectura de producción real, normalmente se combina con NAT Gateway y un diseño de rutas más elaborado para tráfico tanto de entrada como de salida.
+## Prerrequisitos
 
-## Paso 1: Plantilla CloudFormation
+- AWS CLI configurado, región `eu-west-1`.
+- Permisos para VPC, Network Firewall, IAM, EC2, CloudWatch Logs.
+
+## Paso 1: Despliega la plantilla
+
+Guarda esto como `modulo9-practica5-network-firewall.yaml`:
 
 ```yaml
 AWSTemplateFormatVersion: '2010-09-09'
-Description: >
-  Modulo 9 - Practica 5: AWS Network Firewall + VPC Flow Logs - auditoria y proteccion de trafico.
-  Version corregida: usa "RuleGroup" (no "RuleGroupProperties") y anade las rutas
-  necesarias para que la instancia de prueba realmente pase por el firewall.
+Description: Modulo 9 - Practica 5: AWS Network Firewall + VPC Flow Logs
 
 Resources:
 
@@ -49,15 +53,14 @@ Resources:
       EnableDnsSupport: true
       EnableDnsHostnames: true
 
-  ## --- Subred protegida (aqui vive la instancia bajo prueba) ---
   SubnetProtegida:
     Type: 'AWS::EC2::Subnet'
     Properties:
       VpcId: !Ref Practica5Vpc
       CidrBlock: '10.150.1.0/24'
       AvailabilityZone: !Select [0, !GetAZs '']
+      MapPublicIpOnLaunch: true
 
-  ## --- Subred del Firewall (requisito de Network Firewall: subred dedicada) ---
   SubnetFirewall:
     Type: 'AWS::EC2::Subnet'
     Properties:
@@ -74,11 +77,6 @@ Resources:
       VpcId: !Ref Practica5Vpc
       InternetGatewayId: !Ref InternetGateway
 
-  ## ============================================
-  ## RUTAS - lo que faltaba en la version anterior
-  ## ============================================
-
-  ## La subred del firewall SI tiene salida directa a Internet
   SubnetFirewallRouteTable:
     Type: 'AWS::EC2::RouteTable'
     Properties:
@@ -98,9 +96,6 @@ Resources:
       DestinationCidrBlock: '0.0.0.0/0'
       GatewayId: !Ref InternetGateway
 
-  ## La subred protegida NO tiene ruta a IGW directa - se anade a mano
-  ## despues del despliegue, cuando ya se conoce el EndpointId del firewall
-  ## (ver Paso 2b mas abajo). Aqui solo se crea la tabla vacia.
   SubnetProtegidaRouteTable:
     Type: 'AWS::EC2::RouteTable'
     Properties:
@@ -112,9 +107,6 @@ Resources:
       SubnetId: !Ref SubnetProtegida
       RouteTableId: !Ref SubnetProtegidaRouteTable
 
-  ## Tabla de rutas asociada al propio IGW ("edge association"): necesaria
-  ## para que el trafico de VUELTA hacia la subred protegida tambien pase
-  ## por el firewall, no solo el de salida.
   IGWRouteTable:
     Type: 'AWS::EC2::RouteTable'
     Properties:
@@ -126,9 +118,6 @@ Resources:
       GatewayId: !Ref InternetGateway
       RouteTableId: !Ref IGWRouteTable
 
-  ## ============================================
-  ## AWS NETWORK FIREWALL
-  ## ============================================
   RuleGroup:
     Type: 'AWS::NetworkFirewall::RuleGroup'
     Properties:
@@ -166,7 +155,6 @@ Resources:
       SubnetMappings:
         - SubnetId: !Ref SubnetFirewall
 
-  ## --- Logging del propio firewall (alertas y flujo) hacia CloudWatch ---
   FirewallLogGroup:
     Type: 'AWS::Logs::LogGroup'
     Properties:
@@ -188,9 +176,6 @@ Resources:
             LogDestination:
               logGroup: !Ref FirewallLogGroup
 
-  ## ============================================
-  ## VPC FLOW LOGS (a nivel de VPC completa)
-  ## ============================================
   FlowLogsLogGroup:
     Type: 'AWS::Logs::LogGroup'
     Properties:
@@ -229,9 +214,6 @@ Resources:
       LogGroupName: !Ref FlowLogsLogGroup
       DeliverLogsPermissionArn: !GetAtt FlowLogsRole.Arn
 
-  ## ============================================
-  ## Instancia bajo prueba (ahora en la subred PROTEGIDA, no en la publica)
-  ## ============================================
   InstanceRole:
     Type: 'AWS::IAM::Role'
     Properties:
@@ -255,7 +237,7 @@ Resources:
   InstanceSecurityGroup:
     Type: 'AWS::EC2::SecurityGroup'
     Properties:
-      GroupDescription: 'Sin restricciones adicionales - el filtrado lo hace Network Firewall'
+      GroupDescription: 'Filtrado delegado en Network Firewall'
       VpcId: !Ref Practica5Vpc
 
   InstanciaDePrueba:
@@ -271,9 +253,22 @@ Resources:
         - Key: Name
           Value: 'Modulo9-Practica5-InstanciaPrueba'
 
+  InstanciaEIP:
+    Type: 'AWS::EC2::EIP'
+    Properties:
+      Domain: 'vpc'
+
+  InstanciaEIPAssoc:
+    Type: 'AWS::EC2::EIPAssociation'
+    Properties:
+      InstanceId: !Ref InstanciaDePrueba
+      AllocationId: !GetAtt InstanciaEIP.AllocationId
+
 Outputs:
   InstanciaDePruebaId:
     Value: !Ref InstanciaDePrueba
+  InstanciaPublicIp:
+    Value: !Ref InstanciaEIP
   FirewallArn:
     Value: !GetAtt NetworkFirewall.FirewallArn
   FlowLogsLogGroupName:
@@ -284,92 +279,141 @@ Outputs:
     Value: !Ref SubnetProtegidaRouteTable
   IGWRouteTableId:
     Value: !Ref IGWRouteTable
-  SubnetProtegidaCidr:
-    Value: '10.150.1.0/24'
 ```
 
-**Puntos clave de la plantilla:**
-
-*   `RuleGroup` de tipo `STATEFUL` con `RulesSourceList` — este es el formato más simple de regla de Network Firewall: una lista de dominios a bloquear (`DENYLIST`), evaluados contra el `HTTP_HOST` (para tráfico HTTP sin cifrar) y el `TLS_SNI` (el nombre de dominio visible en el handshake TLS, incluso para tráfico HTTPS cifrado — Network Firewall puede filtrar por dominio sin necesidad de descifrar el tráfico).
-*   `StatelessDefaultActions: aws:forward_to_sfe` — indica que todo el tráfico se envía al motor de inspección con estado (Stateful Firewall Engine); es la configuración estándar cuando solo se usan reglas stateful, como en esta práctica introductoria.
-*   `FirewallLoggingConfig` con dos `LogType` distintos — `ALERT` registra específicamente los eventos donde una regla bloqueó o marcó tráfico; `FLOW` registra el tráfico general que pasa por el firewall (similar en concepto a VPC Flow Logs, pero específico de Network Firewall). Ambos van al mismo log group en esta práctica, pero en producción real suelen separarse.
-*   VPC Flow Logs y Network Firewall Logs son complementarios, no redundantes: Flow Logs registra el tráfico de toda la VPC (incluido el que nunca pasa por el firewall, si hay rutas que lo evitan); los logs de Network Firewall registran específicamente lo que pasó por el firewall y qué decisión tomó sobre ello.
-
-## Paso 2: Desplegar
+Despliega:
 
 ```bash
-aws cloudformation deploy --template-file modulo9-practica5-network-firewall.yaml --stack-name Modulo9-Practica5-NFW --capabilities CAPABILITY_NAMED_IAM --region eu-west-1
+aws cloudformation deploy \
+  --template-file modulo9-practica5-network-firewall.yaml \
+  --stack-name Modulo9-Practica5-NFW \
+  --capabilities CAPABILITY_NAMED_IAM \
+  --region eu-west-1
 ```
 
-> ⏱️ Network Firewall es uno de los recursos más lentos de desplegar en todo AWS — puede tardar 10-15 minutos solo para el propio firewall, además del resto de la infraestructura.
+⏱️ Tarda entre 5 y 10 minutos por el aprovisionamiento de Network Firewall.
+
+## Paso 2: Completa el enrutado hacia el firewall
+
+```bash
+FIREWALL_ARN=$(aws cloudformation describe-stacks \
+  --stack-name Modulo9-Practica5-NFW --region eu-west-1 \
+  --query "Stacks[0].Outputs[?OutputKey=='FirewallArn'].OutputValue" --output text)
+
+aws network-firewall describe-firewall \
+  --firewall-arn "$FIREWALL_ARN" --region eu-west-1 \
+  --query "FirewallStatus.Status"
+```
+
+Espera hasta que devuelva `"READY"`. Luego:
+
+```bash
+ENDPOINT_ID=$(aws network-firewall describe-firewall \
+  --firewall-arn "$FIREWALL_ARN" --region eu-west-1 \
+  --query "FirewallStatus.SyncStates.\"eu-west-1a\".Attachment.EndpointId" --output text)
+
+PROTECTED_RT=$(aws cloudformation describe-stacks \
+  --stack-name Modulo9-Practica5-NFW --region eu-west-1 \
+  --query "Stacks[0].Outputs[?OutputKey=='SubnetProtegidaRouteTableId'].OutputValue" --output text)
+
+IGW_RT=$(aws cloudformation describe-stacks \
+  --stack-name Modulo9-Practica5-NFW --region eu-west-1 \
+  --query "Stacks[0].Outputs[?OutputKey=='IGWRouteTableId'].OutputValue" --output text)
+
+aws ec2 create-route --route-table-id "$PROTECTED_RT" \
+  --destination-cidr-block 0.0.0.0/0 --vpc-endpoint-id "$ENDPOINT_ID" --region eu-west-1
+
+aws ec2 create-route --route-table-id "$IGW_RT" \
+  --destination-cidr-block 10.150.1.0/24 --vpc-endpoint-id "$ENDPOINT_ID" --region eu-west-1
+```
 
 ## Paso 3: Verifica el estado del firewall
 
 ```bash
-FIREWALL_ARN=$(aws cloudformation describe-stacks --stack-name Modulo9-Practica5-NFW --region eu-west-1 --query "Stacks[0].Outputs[?OutputKey=='FirewallArn'].OutputValue" --output text)
-
-aws network-firewall describe-firewall --firewall-arn $FIREWALL_ARN --region eu-west-1 --query "FirewallStatus.Status"
+aws network-firewall describe-firewall \
+  --firewall-arn "$FIREWALL_ARN" --region eu-west-1 \
+  --query "FirewallStatus.{Status:Status,ConfigSync:ConfigurationSyncStateSummary}"
 ```
-
-Espera a que muestre `READY`.
 
 ## Paso 4: Conéctate a la instancia de prueba
 
 ```bash
-INSTANCE_ID=$(aws cloudformation describe-stacks --stack-name Modulo9-Practica5-NFW --region eu-west-1 --query "Stacks[0].Outputs[?OutputKey=='InstanciaDePruebaId'].OutputValue" --output text)
+INSTANCE_ID=$(aws cloudformation describe-stacks \
+  --stack-name Modulo9-Practica5-NFW --region eu-west-1 \
+  --query "Stacks[0].Outputs[?OutputKey=='InstanciaDePruebaId'].OutputValue" --output text)
 
-aws ssm start-session --target $INSTANCE_ID --region eu-west-1
+aws ec2 reboot-instances --instance-ids "$INSTANCE_ID" --region eu-west-1
 ```
 
-## Paso 5: Prueba acceso a un dominio NO bloqueado (debe funcionar)
+Espera 2-3 minutos y confirma que el agente está online:
 
 ```bash
-curl -s -o /dev/null -w "Codigo HTTP: %{http_code}
-" --max-time 5 https://aws.amazon.com
+aws ssm describe-instance-information \
+  --filters "Key=InstanceIds,Values=$INSTANCE_ID" --region eu-west-1
 ```
 
-Debería devolver un código HTTP normal (200, 301, etc.), confirmando que el tráfico general no está siendo bloqueado.
-
-## Paso 6: El ejercicio central — prueba acceso al dominio bloqueado
+Cuando `PingStatus` sea `"Online"`:
 
 ```bash
-curl -v --max-time 5 https://example.com
+aws ssm start-session --target "$INSTANCE_ID" --region eu-west-1
 ```
 
-Dependiendo de cómo esté enrutado exactamente el tráfico hacia el firewall en tu configuración final, esto debería fallar o quedarse sin respuesta — Network Firewall, al detectar `example.com` en el SNI de la conexión TLS, la bloquea según la regla `DENYLIST` configurada.
+## Paso 5: Prueba 1 — tráfico permitido
 
-## Paso 7: Consulta las alertas generadas por el firewall
-
-Sal de la sesión (`exit`) y desde la terminal local:
+Desde la sesión de Session Manager:
 
 ```bash
-FIREWALL_LOG_GROUP=$(aws cloudformation describe-stacks --stack-name Modulo9-Practica5-NFW --region eu-west-1 --query "Stacks[0].Outputs[?OutputKey=='FirewallLogGroupName'].OutputValue" --output text)
-
-aws logs tail $FIREWALL_LOG_GROUP --since 10m --region eu-west-1
+curl -s -o /dev/null -w "%{http_code}\n" https://aws.amazon.com
 ```
 
-Deberías ver eventos de tipo `ALERT` mostrando el intento de conexión hacia `example.com` y la acción `DROP` tomada por la regla.
+Debe devolver `200`.
 
-## Paso 8: Correlaciona con VPC Flow Logs (conexión con la práctica de VPC)
+## Paso 6: Prueba 2 — tráfico bloqueado
 
 ```bash
-FLOW_LOG_GROUP=$(aws cloudformation describe-stacks --stack-name Modulo9-Practica5-NFW --region eu-west-1 --query "Stacks[0].Outputs[?OutputKey=='FlowLogsLogGroupName'].OutputValue" --output text)
+curl -s -o /dev/null -w "%{http_code}\n" --max-time 5 https://www.example.com
 ```
 
-Ve a CloudWatch → Logs Insights, selecciona el log group de Flow Logs, y ejecuta:
+Debe fallar o quedarse en timeout.
 
-```text
-fields @timestamp, srcaddr, dstaddr, dstport, action
-| filter action = "REJECT"
-| sort @timestamp desc
-| limit 20
+## Paso 7: Consulta las alertas de Network Firewall
+
+```bash
+aws logs filter-log-events \
+  --log-group-name /practica5/network-firewall \
+  --region eu-west-1 \
+  --filter-pattern "ALERT" \
+  --query "events[].message" --output text
 ```
+
+Busca en el resultado el campo `"alert"` con `"signature_id"` asociado a la regla de dominio, y el campo `"tls"` o `"http"` mostrando `example.com` como el host que disparó el bloqueo.
+
+## Paso 8: Correlaciona con VPC Flow Logs
+
+```bash
+aws logs filter-log-events \
+  --log-group-name /practica5/vpc-flow-logs \
+  --region eu-west-1 \
+  --filter-pattern "REJECT" \
+  --query "events[].message" --output text
+```
+
+Cada línea tiene el formato `version account-id interface-id srcaddr dstaddr srcport dstport protocol packets bytes start end action log-status`. Comprueba:
+
+- **`action`**: si no aparece ningún `REJECT`, es el resultado esperado — el bloqueo lo hizo Network Firewall a nivel de dominio, no un Security Group/NACL a nivel de paquete.
+- **`dstport`**: en las conexiones de prueba, verás tráfico hacia el puerto `443`.
+- **`srcaddr`**: debe coincidir con la IP privada de tu instancia (`10.150.1.x`).
+
+La evidencia real del bloqueo por dominio está en el log group `/practica5/network-firewall` del Paso 7, no en Flow Logs.
 
 ## Paso 9: Limpieza
 
 ```bash
+aws ec2 delete-route --route-table-id "$PROTECTED_RT" --destination-cidr-block 0.0.0.0/0 --region eu-west-1
+aws ec2 delete-route --route-table-id "$IGW_RT" --destination-cidr-block 10.150.1.0/24 --region eu-west-1
+
 aws cloudformation delete-stack --stack-name Modulo9-Practica5-NFW --region eu-west-1
-aws cloudformation describe-stacks --stack-name Modulo9-Practica5-NFW --region eu-west-1
+aws cloudformation wait stack-delete-complete --stack-name Modulo9-Practica5-NFW --region eu-west-1
 ```
 
-> ⚠️ Al igual que en el despliegue, la eliminación de Network Firewall puede tardar 10-15 minutos adicionales — es uno de los recursos más lentos de desmantelar en toda la plataforma.](aws: [ERROR]: Failed to create the changeset: Waiter ChangeSetCreateComplete failed: Waiter encountered a terminal failure state: For expression "Status" we matched expected path: "FAILED" Status: FAILED. Reason: The following hook(s)/validation failed: [AWS::EarlyValidation::PropertyValidation]. To troubleshoot Early Validation errors, use the DescribeEvents API for detailed failure information.)
+💰 Network Firewall factura por hora de endpoint activo y por GB inspeccionado. Bórralo en cuanto termines.
