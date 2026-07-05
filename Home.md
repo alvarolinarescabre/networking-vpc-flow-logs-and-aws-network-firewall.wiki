@@ -2,7 +2,7 @@
 
 ## Objetivo
 
-A diferencia de tu práctica de "VPC Endpoints" (donde *consumes* servicios de AWS como S3 o DynamoDB), aquí vas a **publicar tu propio servicio** detrás de un Network Load Balancer y exponerlo mediante un VPC Endpoint Service, para que otra VPC lo consuma de forma privada — sin peering, sin tránsito por internet, y sin superposición de CIDRs entre las dos VPCs.
+Publicar un servicio propio detrás de un Network Load Balancer y exponerlo mediante un VPC Endpoint Service, para que otra VPC lo consuma de forma privada — sin peering, sin tránsito por internet, y sin superposición de CIDRs entre las dos VPCs.
 
 ## Arquitectura
 
@@ -13,18 +13,22 @@ A diferencia de tu práctica de "VPC Endpoints" (donde *consumes* servicios de A
    │  10.80.1.0/24            │               │  10.90.1.0/24            │
    │  [InstanciaBackend]      │               │  [InstanciaConsumidora]  │
    │        │                 │               │        │                 │
-   │  Network Load Balancer   │               │  Interface VPC Endpoint  │
-   │        │                 │               │  (ENI privada)           │
-   │  VPC Endpoint Service ───┼── PrivateLink ─┼────────┘                 │
-   └──────────────────────────┘               └──────────────────────────┘
+   │  Network Load Balancer   │               │  Interface Endpoints:    │
+   │        │                 │               │  - PrivateLink service   │
+   │  VPC Endpoint Service ───┼── PrivateLink ─┼──  - ssm                 │
+   └──────────────────────────┘               │  - ssmmessages          │
+                                                │  - ec2messages          │
+                                                └──────────────────────────┘
 ```
+
+La subred consumidora es totalmente privada: sin Internet Gateway, sin NAT. La instancia se gestiona por SSM a través de Interface Endpoints, no por internet.
 
 ## Prerrequisitos
 
 - AWS CLI configurado, región `eu-west-1`.
-- Ambas VPCs se despliegan en la misma cuenta (evita la gestión de permisos cross-account, que es un tema aparte).
+- Ambas VPCs en la misma cuenta.
 
-## Paso 1: Despliega la VPC proveedora (backend + NLB + Endpoint Service)
+## Paso 1: Despliega la VPC proveedora
 
 Guarda como `modulo8-privatelink-proveedor.yaml`:
 
@@ -51,7 +55,7 @@ Resources:
   BackendSecurityGroup:
     Type: 'AWS::EC2::SecurityGroup'
     Properties:
-      GroupDescription: 'Permite HTTP desde la propia VPC (NLB preserva la IP origen)'
+      GroupDescription: 'Permite HTTP desde la propia VPC'
       VpcId: !Ref ProviderVpc
       SecurityGroupIngress:
         - { IpProtocol: 'tcp', FromPort: 80, ToPort: 80, CidrIp: '10.80.0.0/16' }
@@ -142,8 +146,6 @@ aws cloudformation deploy \
 
 ## Paso 2: Obtén el nombre completo del servicio
 
-El `ServiceName` (formato `com.amazonaws.vpce.eu-west-1.vpce-svc-xxxxxxxx`) lo asigna AWS al crear el recurso, así que se consulta después del despliegue:
-
 ```bash
 SERVICE_ID=$(aws cloudformation describe-stacks \
   --stack-name Modulo8-PrivateLink-Proveedor --region eu-west-1 \
@@ -155,8 +157,6 @@ SERVICE_NAME=$(aws ec2 describe-vpc-endpoint-service-configurations \
 
 echo "Service Name: $SERVICE_NAME"
 ```
-
-Guarda ese valor, lo necesitas en el Paso 3.
 
 ## Paso 3: Despliega la VPC consumidora
 
@@ -204,6 +204,44 @@ Resources:
       SubnetIds: [ !Ref SubnetConsumidor ]
       SecurityGroupIds: [ !GetAtt EndpointSecurityGroup.GroupId ]
 
+  SsmEndpointsSecurityGroup:
+    Type: 'AWS::EC2::SecurityGroup'
+    Properties:
+      GroupDescription: 'Permite HTTPS desde la VPC hacia los endpoints de SSM'
+      VpcId: !Ref ConsumerVpc
+      SecurityGroupIngress:
+        - { IpProtocol: 'tcp', FromPort: 443, ToPort: 443, CidrIp: '10.90.0.0/16' }
+
+  SsmEndpoint:
+    Type: 'AWS::EC2::VPCEndpoint'
+    Properties:
+      VpcId: !Ref ConsumerVpc
+      VpcEndpointType: 'Interface'
+      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.ssm'
+      SubnetIds: [ !Ref SubnetConsumidor ]
+      SecurityGroupIds: [ !GetAtt SsmEndpointsSecurityGroup.GroupId ]
+      PrivateDnsEnabled: true
+
+  SsmMessagesEndpoint:
+    Type: 'AWS::EC2::VPCEndpoint'
+    Properties:
+      VpcId: !Ref ConsumerVpc
+      VpcEndpointType: 'Interface'
+      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.ssmmessages'
+      SubnetIds: [ !Ref SubnetConsumidor ]
+      SecurityGroupIds: [ !GetAtt SsmEndpointsSecurityGroup.GroupId ]
+      PrivateDnsEnabled: true
+
+  Ec2MessagesEndpoint:
+    Type: 'AWS::EC2::VPCEndpoint'
+    Properties:
+      VpcId: !Ref ConsumerVpc
+      VpcEndpointType: 'Interface'
+      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.ec2messages'
+      SubnetIds: [ !Ref SubnetConsumidor ]
+      SecurityGroupIds: [ !GetAtt SsmEndpointsSecurityGroup.GroupId ]
+      PrivateDnsEnabled: true
+
   ConsumerInstanceRole:
     Type: 'AWS::IAM::Role'
     Properties:
@@ -245,7 +283,7 @@ Outputs:
     Value: !Ref InterfaceEndpoint
 ```
 
-Despliega, pasando el `ServiceName` del Paso 2 como parámetro:
+Despliega, pasando el `ServiceName` del Paso 2:
 
 ```bash
 aws cloudformation deploy \
@@ -256,7 +294,32 @@ aws cloudformation deploy \
   --region eu-west-1
 ```
 
-## Paso 4: Obtén el nombre DNS del endpoint
+⏱️ Espera 1-2 minutos tras el `CREATE_COMPLETE` a que los cuatro Interface Endpoints pasen a `available` antes de intentar conectar por SSM.
+
+## Paso 4: Conéctate a la instancia consumidora
+
+```bash
+INSTANCE_ID=$(aws cloudformation describe-stacks \
+  --stack-name Modulo8-PrivateLink-Consumidor --region eu-west-1 \
+  --query "Stacks[0].Outputs[?OutputKey=='InstanciaConsumidoraId'].OutputValue" --output text)
+
+aws ssm describe-instance-information \
+  --filters "Key=InstanceIds,Values=$INSTANCE_ID" --region eu-west-1
+```
+
+Si `PingStatus` no aparece o no es `"Online"`, reinicia la instancia para forzar el registro:
+
+```bash
+aws ec2 reboot-instances --instance-ids "$INSTANCE_ID" --region eu-west-1
+```
+
+Cuando esté online:
+
+```bash
+aws ssm start-session --target "$INSTANCE_ID" --region eu-west-1
+```
+
+## Paso 5: Obtén el DNS del endpoint de PrivateLink
 
 ```bash
 ENDPOINT_ID=$(aws cloudformation describe-stacks \
@@ -267,25 +330,17 @@ aws ec2 describe-vpc-endpoints --vpc-endpoint-ids "$ENDPOINT_ID" --region eu-wes
   --query "VpcEndpoints[0].DnsEntries[0].DnsName" --output text
 ```
 
-## Paso 5: Prueba la conectividad privada
+## Paso 6: Prueba la conectividad privada
 
-```bash
-INSTANCE_ID=$(aws cloudformation describe-stacks \
-  --stack-name Modulo8-PrivateLink-Consumidor --region eu-west-1 \
-  --query "Stacks[0].Outputs[?OutputKey=='InstanciaConsumidoraId'].OutputValue" --output text)
-
-aws ssm start-session --target "$INSTANCE_ID" --region eu-west-1
-```
-
-Dentro de la sesión (sustituye por el DNS name del Paso 4):
+Desde la sesión SSM abierta en el Paso 4:
 
 ```bash
 curl http://<DNS_NAME_DEL_ENDPOINT>
 ```
 
-Debe responder `Hola desde el backend detras de PrivateLink`. Confirma que el tráfico nunca sale a internet ni cruza ninguna VPC peering — viaja íntegramente por la red interna de AWS a través del Endpoint Service.
+Debe responder `Hola desde el backend detras de PrivateLink`. El tráfico viaja íntegramente por la red interna de AWS.
 
-## Paso 6: Limpieza
+## Paso 7: Limpieza
 
 ```bash
 aws cloudformation delete-stack --stack-name Modulo8-PrivateLink-Consumidor --region eu-west-1
@@ -295,4 +350,4 @@ aws cloudformation delete-stack --stack-name Modulo8-PrivateLink-Proveedor --reg
 aws cloudformation wait stack-delete-complete --stack-name Modulo8-PrivateLink-Proveedor --region eu-west-1
 ```
 
-💰 El Network Load Balancer y el VPC Endpoint Service/Interface Endpoint facturan por hora activa. Bórralos al terminar.
+💰 El Network Load Balancer y los cuatro Interface Endpoints (PrivateLink + 3 de SSM) facturan por hora activa. Bórralos al terminar.
