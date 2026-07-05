@@ -314,8 +314,6 @@ fields @timestamp, srcaddr, dstaddr, dstport, action
 | limit 20
 ```
 
-El matiz importante que hay que remarcar aquí: dependiendo de en qué punto exacto del recorrido de red se bloqueó el tráfico (Network Firewall vs. Security Group vs. NACL), puede que Flow Logs no muestre explícitamente el bloqueo del firewall como un `REJECT` — Flow Logs opera a nivel de interfaz de red (ENI), y el registro de qué pasó dentro de Network Firewall vive específicamente en sus propios logs (Paso 7), no en Flow Logs. Esto es exactamente el motivo por el que ambos sistemas de logging son complementarios: Flow Logs te dice qué tráfico entró/salió de cada interfaz; los logs de Network Firewall te dicen qué decisión tomó la capa de inspección profunda sobre ese tráfico.
-
 ## Paso 9: Limpieza
 
 ```bash
