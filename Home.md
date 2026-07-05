@@ -323,4 +323,4 @@ aws cloudformation delete-stack --stack-name Modulo9-Practica5-NFW --region eu-w
 aws cloudformation describe-stacks --stack-name Modulo9-Practica5-NFW --region eu-west-1
 ```
 
-> ⚠️ Al igual que en el despliegue, la eliminación de Network Firewall puede tardar 10-15 minutos adicionales — es uno de los recursos más lentos de desmantelar en toda la plataforma.
+> ⚠️ Al igual que en el despliegue, la eliminación de Network Firewall puede tardar 10-15 minutos adicionales — es uno de los recursos más lentos de desmantelar en toda la plataforma.](aws: [ERROR]: Failed to create the changeset: Waiter ChangeSetCreateComplete failed: Waiter encountered a terminal failure state: For expression "Status" we matched expected path: "FAILED" Status: FAILED. Reason: The following hook(s)/validation failed: [AWS::EarlyValidation::PropertyValidation]. To troubleshoot Early Validation errors, use the DescribeEvents API for detailed failure information.)
