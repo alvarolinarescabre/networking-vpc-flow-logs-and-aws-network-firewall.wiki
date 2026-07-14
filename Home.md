@@ -319,7 +319,7 @@ Cuando esté online:
 aws ssm start-session --target "$INSTANCE_ID" --region eu-west-1
 ```
 
-## Paso 5: Obtén el DNS del endpoint de PrivateLink
+## Paso 5: Obtén el DNS del endpoint de PrivateLink desde el equipo Local, para ello hacemos primero `exit` y después estos comandos:
 
 ```bash
 ENDPOINT_ID=$(aws cloudformation describe-stacks \
